@@ -3,6 +3,7 @@
 
 #include "flux.hpp"
 #include "mmdit.hpp"
+#include "qwen_image.hpp"
 #include "unet.hpp"
 #include "wan.hpp"
 
@@ -201,6 +202,59 @@ struct FluxModel : public DiffusionModel {
                             output,
                             output_ctx,
                             diffusion_params.skip_layers);
+    }
+};
+
+struct QwenImageModel : public DiffusionModel {
+    QwenImage::QwenImageRunner runner;
+
+    QwenImageModel(ggml_backend_t backend,
+                   bool offload_params_to_cpu,
+                   const String2GGMLType& tensor_types = {},
+                   bool flash_attn = false)
+        : runner(backend, offload_params_to_cpu, tensor_types, "model.diffusion_model", flash_attn) {
+    }
+
+    std::string get_desc() {
+        return runner.get_desc();
+    }
+
+    void alloc_params_buffer() {
+        runner.alloc_params_buffer();
+    }
+
+    void free_params_buffer() {
+        runner.free_params_buffer();
+    }
+
+    void free_compute_buffer() {
+        runner.free_compute_buffer();
+    }
+
+    void get_param_tensors(std::map<std::string, struct ggml_tensor*>& tensors) {
+        runner.get_param_tensors(tensors, "model.diffusion_model");
+    }
+
+    size_t get_params_buffer_size() {
+        return runner.get_params_buffer_size();
+    }
+
+    int64_t get_adm_in_channels() {
+        return 0;
+    }
+
+    void compute(int n_threads,
+                 DiffusionParams diffusion_params,
+                 struct ggml_tensor** output     = NULL,
+                 struct ggml_context* output_ctx = NULL) {
+        runner.compute(n_threads,
+                       diffusion_params.x,
+                       diffusion_params.timesteps,
+                       diffusion_params.context,
+                       diffusion_params.c_concat,
+                       diffusion_params.guidance,
+                       output,
+                       output_ctx);
     }
 };
 

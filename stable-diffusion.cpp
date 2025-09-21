@@ -1,5 +1,12 @@
 #include "ggml_extend.hpp"
 
+#include <algorithm>
+#include <cstdlib>
+#include <filesystem>
+#include <memory>
+#include <optional>
+#include <fstream>
+
 #include "model.h"
 #include "rng.hpp"
 #include "rng_philox.hpp"
@@ -12,9 +19,13 @@
 #include "diffusion_model.hpp"
 #include "esrgan.hpp"
 #include "lora.hpp"
+#include "qwen_text_embedder.hpp"
 #include "pmid.hpp"
 #include "tae.hpp"
 #include "vae.hpp"
+#include "json.hpp"
+
+using json = nlohmann::json;
 
 #define STB_IMAGE_IMPLEMENTATION
 #define STB_IMAGE_STATIC
@@ -40,6 +51,7 @@ const char* model_version_to_str[] = {
     "Wan 2.x",
     "Wan 2.2 I2V",
     "Wan 2.2 TI2V",
+    "Qwen-Image",
 };
 
 const char* sampling_methods_str[] = {
@@ -59,6 +71,87 @@ const char* sampling_methods_str[] = {
 };
 
 /*================================================== Helper Functions ================================================*/
+
+struct QwenFlowSchedulerConfig {
+    bool valid                 = false;
+    int num_train_timesteps    = TIMESTEPS;
+    float shift                = 1.0f;
+    bool use_dynamic_shifting  = true;
+    float base_shift           = 0.5f;
+    float max_shift            = 0.9f;
+    int base_image_seq_len     = 256;
+    int max_image_seq_len      = 4096;
+    float shift_terminal       = 0.02f;
+    bool invert_sigmas         = false;
+    bool use_karras_sigmas     = false;
+    bool use_exponential_sigmas = false;
+    bool use_beta_sigmas       = false;
+    bool time_shift_linear     = false;
+    bool stochastic_sampling   = false;
+};
+
+static std::optional<QwenFlowSchedulerConfig> load_qwen_scheduler_config(const std::string& diffusion_model_path) {
+    if (diffusion_model_path.empty()) {
+        return std::nullopt;
+    }
+    std::error_code ec;
+    std::filesystem::path path = std::filesystem::absolute(diffusion_model_path, ec);
+    if (ec) {
+        LOG_WARN("Failed to resolve diffusion model path '%s': %s", diffusion_model_path.c_str(), ec.message().c_str());
+        return std::nullopt;
+    }
+    path = path.parent_path() / "scheduler" / "scheduler_config.json";
+    if (!std::filesystem::exists(path, ec) || ec) {
+        return std::nullopt;
+    }
+    try {
+        std::ifstream stream(path);
+        if (!stream) {
+            LOG_WARN("Failed to open scheduler config '%s'", path.string().c_str());
+            return std::nullopt;
+        }
+        json j;
+        stream >> j;
+        QwenFlowSchedulerConfig cfg;
+        cfg.valid                  = true;
+        cfg.num_train_timesteps    = j.value("num_train_timesteps", cfg.num_train_timesteps);
+        cfg.shift                  = j.value("shift", cfg.shift);
+        cfg.use_dynamic_shifting   = j.value("use_dynamic_shifting", cfg.use_dynamic_shifting);
+        cfg.base_shift             = j.value("base_shift", cfg.base_shift);
+        cfg.max_shift              = j.value("max_shift", cfg.max_shift);
+        cfg.base_image_seq_len     = j.value("base_image_seq_len", cfg.base_image_seq_len);
+        cfg.max_image_seq_len      = j.value("max_image_seq_len", cfg.max_image_seq_len);
+        cfg.shift_terminal         = j.value("shift_terminal", cfg.shift_terminal);
+        cfg.invert_sigmas          = j.value("invert_sigmas", cfg.invert_sigmas);
+        cfg.use_karras_sigmas      = j.value("use_karras_sigmas", cfg.use_karras_sigmas);
+        cfg.use_exponential_sigmas = j.value("use_exponential_sigmas", cfg.use_exponential_sigmas);
+        cfg.use_beta_sigmas        = j.value("use_beta_sigmas", cfg.use_beta_sigmas);
+        cfg.time_shift_linear      = j.value("time_shift_type", std::string("exponential")) == "linear";
+        cfg.stochastic_sampling    = j.value("stochastic_sampling", cfg.stochastic_sampling);
+        return cfg;
+    } catch (const std::exception& e) {
+        LOG_WARN("Failed to parse scheduler config '%s': %s", path.string().c_str(), e.what());
+        return std::nullopt;
+    }
+}
+
+static void apply_qwen_scheduler_config(const QwenFlowSchedulerConfig& cfg,
+                                        const std::shared_ptr<FlowMatchEulerSchedule>& flow) {
+    flow->num_train_timesteps     = cfg.num_train_timesteps;
+    flow->shift                   = cfg.shift;
+    flow->use_dynamic_shifting    = cfg.use_dynamic_shifting;
+    flow->base_shift              = cfg.base_shift;
+    flow->max_shift               = cfg.max_shift;
+    flow->base_image_seq_len      = cfg.base_image_seq_len;
+    flow->max_image_seq_len       = cfg.max_image_seq_len;
+    flow->shift_terminal          = cfg.shift_terminal;
+    flow->invert_sigmas           = cfg.invert_sigmas;
+    flow->use_karras_sigmas       = cfg.use_karras_sigmas;
+    flow->use_exponential_sigmas  = cfg.use_exponential_sigmas;
+    flow->use_beta_sigmas         = cfg.use_beta_sigmas;
+    flow->use_linear_time_shift   = cfg.time_shift_linear;
+    flow->stochastic_sampling     = cfg.stochastic_sampling;
+}
 
 void calculate_alphas_cumprod(float* alphas_cumprod,
                               float linear_start = 0.00085f,
@@ -106,6 +199,9 @@ public:
     std::shared_ptr<PhotoMakerIDEncoder> pmid_model;
     std::shared_ptr<LoraModel> pmid_lora;
     std::shared_ptr<PhotoMakerIDEmbed> pmid_id_embeds;
+
+    std::string diffusion_model_path;
+    std::string high_noise_diffusion_model_path;
 
     std::string taesd_path;
     bool use_tiny_autoencoder            = false;
@@ -204,16 +300,19 @@ public:
             }
         }
 
-        if (strlen(SAFE_STR(sd_ctx_params->diffusion_model_path)) > 0) {
-            LOG_INFO("loading diffusion model from '%s'", sd_ctx_params->diffusion_model_path);
-            if (!model_loader.init_from_file(sd_ctx_params->diffusion_model_path, "model.diffusion_model.")) {
+        diffusion_model_path = SAFE_STR(sd_ctx_params->diffusion_model_path);
+        high_noise_diffusion_model_path = SAFE_STR(sd_ctx_params->high_noise_diffusion_model_path);
+
+        if (!diffusion_model_path.empty()) {
+            LOG_INFO("loading diffusion model from '%s'", diffusion_model_path.c_str());
+            if (!model_loader.init_from_file(diffusion_model_path, "model.diffusion_model.")) {
                 LOG_WARN("loading diffusion model from '%s' failed", sd_ctx_params->diffusion_model_path);
             }
         }
 
-        if (strlen(SAFE_STR(sd_ctx_params->high_noise_diffusion_model_path)) > 0) {
-            LOG_INFO("loading high noise diffusion model from '%s'", sd_ctx_params->high_noise_diffusion_model_path);
-            if (!model_loader.init_from_file(sd_ctx_params->high_noise_diffusion_model_path, "model.high_noise_diffusion_model.")) {
+        if (!high_noise_diffusion_model_path.empty()) {
+            LOG_INFO("loading high noise diffusion model from '%s'", high_noise_diffusion_model_path.c_str());
+            if (!model_loader.init_from_file(high_noise_diffusion_model_path, "model.high_noise_diffusion_model.")) {
                 LOG_WARN("loading diffusion model from '%s' failed", sd_ctx_params->high_noise_diffusion_model_path);
             }
         }
@@ -383,6 +482,39 @@ public:
                                                               version,
                                                               sd_ctx_params->diffusion_flash_attn,
                                                               sd_ctx_params->chroma_use_dit_mask);
+            } else if (sd_version_is_qwen_image(version)) {
+                LOG_INFO("Qwen-Image diffusion support is experimental");
+                std::string qwen_tokenizer_dir;
+                if (const char* env_tok = std::getenv("QWEN_TOKENIZER_DIR")) {
+                    qwen_tokenizer_dir = env_tok;
+                }
+                if (qwen_tokenizer_dir.empty()) {
+                    std::string diffusion_path = SAFE_STR(sd_ctx_params->diffusion_model_path);
+                    if (!diffusion_path.empty()) {
+                        std::error_code ec;
+                        std::filesystem::path parent = std::filesystem::absolute(std::filesystem::path(diffusion_path), ec).parent_path();
+                        if (!ec) {
+                            std::filesystem::path candidate = parent / "tokenizer";
+                            if (std::filesystem::exists(candidate, ec) && !ec) {
+                                qwen_tokenizer_dir = candidate.string();
+                            }
+                        }
+                    }
+                }
+                if (!qwen_tokenizer_dir.empty()) {
+                    LOG_INFO("Using Qwen tokenizer assets from '%s'", qwen_tokenizer_dir.c_str());
+                } else {
+                    LOG_WARN("Qwen tokenizer assets not found; set QWEN_TOKENIZER_DIR to enable full tokenization");
+                }
+                cond_stage_model = std::make_shared<Qwen::TextEmbedder>(clip_backend,
+                                                                         offload_params_to_cpu,
+                                                                         model_loader.tensor_storages_types,
+                                                                         "text_encoder",
+                                                                         qwen_tokenizer_dir);
+                diffusion_model = std::make_shared<QwenImageModel>(backend,
+                                                                   offload_params_to_cpu,
+                                                                   model_loader.tensor_storages_types,
+                                                                   sd_ctx_params->diffusion_flash_attn);
             } else if (sd_version_is_wan(version)) {
                 cond_stage_model = std::make_shared<T5CLIPEmbedder>(clip_backend,
                                                                     offload_params_to_cpu,
@@ -765,8 +897,53 @@ public:
                 LOG_INFO("Running with SmoothStep scheduler");
                 denoiser->scheduler = std::make_shared<SmoothStepSchedule>();
                 break;
+            case FLOWMATCH_EULER:
+                LOG_INFO("Running with FlowMatch Euler scheduler (experimental)");
+                {
+                    auto flow = std::make_shared<FlowMatchEulerSchedule>();
+                    flow->version              = version;
+                    flow->num_train_timesteps  = TIMESTEPS;
+                    flow->shift                = 1.0f;
+                    flow->use_dynamic_shifting = true;
+                    flow->base_shift           = 0.5f;
+                    flow->max_shift            = 0.9f;
+                    flow->base_image_seq_len   = 256;
+                    flow->max_image_seq_len    = 8192;
+                    flow->shift_terminal       = 0.02f;
+                    flow->invert_sigmas        = false;
+                    flow->use_karras_sigmas    = false;
+                    flow->use_exponential_sigmas = false;
+                    flow->use_beta_sigmas      = false;
+                    flow->use_linear_time_shift = false;
+                    if (auto cfg = load_qwen_scheduler_config(diffusion_model_path)) {
+                        apply_qwen_scheduler_config(*cfg, flow);
+                    }
+                    denoiser->scheduler        = flow;
+                }
+                break;
             case DEFAULT:
-                // Don't touch anything.
+                if (sd_version_is_qwen_image(version)) {
+                    LOG_INFO("Qwen-Image defaulting to FlowMatch Euler scheduler");
+                    auto flow = std::make_shared<FlowMatchEulerSchedule>();
+                    flow->version              = version;
+                    flow->num_train_timesteps  = TIMESTEPS;
+                    flow->shift                = 1.0f;
+                    flow->use_dynamic_shifting = true;
+                    flow->base_shift           = 0.5f;
+                    flow->max_shift            = 0.9f;
+                    flow->base_image_seq_len   = 256;
+                    flow->max_image_seq_len    = 8192;
+                    flow->shift_terminal       = 0.02f;
+                    flow->invert_sigmas        = false;
+                    flow->use_karras_sigmas    = false;
+                    flow->use_exponential_sigmas = false;
+                    flow->use_beta_sigmas      = false;
+                    flow->use_linear_time_shift = false;
+                    if (auto cfg = load_qwen_scheduler_config(diffusion_model_path)) {
+                        apply_qwen_scheduler_config(*cfg, flow);
+                    }
+                    denoiser->scheduler        = flow;
+                }
                 break;
             default:
                 LOG_ERROR("Unknown scheduler %i", scheduler);
@@ -1634,6 +1811,7 @@ const char* schedule_to_str[] = {
     "sgm_uniform",
     "simple",
     "smoothstep",
+    "flowmatch_euler",
 };
 
 const char* sd_schedule_name(enum scheduler_t scheduler) {
@@ -2288,6 +2466,16 @@ sd_image_t* generate_image(sd_ctx_t* sd_ctx, const sd_img_gen_params_t* sd_img_g
     size_t t0 = ggml_time_ms();
 
     sd_ctx->sd->init_scheduler(sd_img_gen_params->sample_params.scheduler);
+    if (auto flow = std::dynamic_pointer_cast<FlowMatchEulerSchedule>(sd_ctx->sd->denoiser->scheduler)) {
+        int latent_w   = width / 8;
+        int latent_h   = height / 8;
+        int patch_size = 2;
+        if (sd_version_is_flux(sd_ctx->sd->version) || sd_version_is_sd3(sd_ctx->sd->version)) {
+            patch_size = 1;
+        }
+        int seq_len = std::max(1, (latent_w / patch_size) * (latent_h / patch_size));
+        flow->set_mu_from_seq_len(seq_len);
+    }
     std::vector<float> sigmas = sd_ctx->sd->denoiser->get_sigmas(sample_steps);
 
     ggml_tensor* init_latent   = NULL;
@@ -2493,10 +2681,24 @@ SD_API sd_image_t* generate_video(sd_ctx_t* sd_ctx, const sd_vid_gen_params_t* s
     LOG_INFO("generate_video %dx%dx%d", width, height, frames);
 
     sd_ctx->sd->init_scheduler(sd_vid_gen_params->sample_params.scheduler);
+    if (auto flow = std::dynamic_pointer_cast<FlowMatchEulerSchedule>(sd_ctx->sd->denoiser->scheduler)) {
+        int latent_w   = width / 8;
+        int latent_h   = height / 8;
+        int patch_size = 2;
+        int seq_len    = std::max(1, (latent_w / patch_size) * (latent_h / patch_size));
+        flow->set_mu_from_seq_len(seq_len);
+    }
 
     int high_noise_sample_steps = 0;
     if (sd_ctx->sd->high_noise_diffusion_model) {
         sd_ctx->sd->init_scheduler(sd_vid_gen_params->high_noise_sample_params.scheduler);
+        if (auto flow = std::dynamic_pointer_cast<FlowMatchEulerSchedule>(sd_ctx->sd->denoiser->scheduler)) {
+            int latent_w   = width / 8;
+            int latent_h   = height / 8;
+            int patch_size = 2;
+            int seq_len    = std::max(1, (latent_w / patch_size) * (latent_h / patch_size));
+            flow->set_mu_from_seq_len(seq_len);
+        }
         high_noise_sample_steps = sd_vid_gen_params->high_noise_sample_params.sample_steps;
     }
 

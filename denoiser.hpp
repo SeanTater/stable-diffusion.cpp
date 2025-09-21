@@ -4,6 +4,9 @@
 #include "ggml_extend.hpp"
 #include "gits_noise.inl"
 
+#include <algorithm>
+#include <cmath>
+
 /*================================================= CompVisDenoiser ==================================================*/
 
 // Ref: https://github.com/crowsonkb/k-diffusion/blob/master/k_diffusion/external.py
@@ -324,6 +327,129 @@ struct SmoothStepSchedule : SigmaSchedule {
         }
 
         result.push_back(0.f);
+        return result;
+    }
+};
+
+struct FlowMatchEulerSchedule : SigmaSchedule {
+    int num_train_timesteps     = TIMESTEPS;
+    float shift                 = 1.0f;
+    bool use_dynamic_shifting   = true;
+    float base_shift            = 0.5f;
+    float max_shift             = 1.15f;
+    int base_image_seq_len      = 256;
+    int max_image_seq_len       = 4096;
+    float shift_terminal        = 0.0f;
+    bool invert_sigmas          = false;
+    bool use_karras_sigmas      = false;
+    bool use_exponential_sigmas = false;
+    bool use_beta_sigmas        = false;
+    bool stochastic_sampling    = false;
+    bool use_linear_time_shift  = false;
+
+    float dynamic_mu            = 1.0f;
+    bool has_dynamic_mu         = false;
+    bool warned_missing_mu      = false;
+
+    void set_mu(float mu) {
+        dynamic_mu    = mu;
+        has_dynamic_mu = true;
+    }
+
+    void set_mu_from_seq_len(int image_seq_len) {
+        if (!use_dynamic_shifting) {
+            return;
+        }
+        if (max_image_seq_len <= base_image_seq_len) {
+            set_mu(base_shift);
+            return;
+        }
+        float m = (max_shift - base_shift) / float(max_image_seq_len - base_image_seq_len);
+        float b = base_shift - m * float(base_image_seq_len);
+        float mu = m * float(image_seq_len) + b;
+        mu       = std::max(base_shift, std::min(max_shift, mu));
+        set_mu(mu);
+    }
+
+    float time_shift_exponential(float mu, float sigma_param, float t) const {
+        float clamped_t = std::clamp(t, 1e-6f, 1.0f - 1e-6f);
+        float exp_mu    = std::exp(mu);
+        float denom     = exp_mu + std::pow(1.0f / clamped_t - 1.0f, sigma_param);
+        return exp_mu / denom;
+    }
+
+    float time_shift_linear_fn(float mu, float sigma_param, float t) const {
+        float clamped_t = std::clamp(t, 1e-6f, 1.0f - 1e-6f);
+        float denom     = mu + std::pow(1.0f / clamped_t - 1.0f, sigma_param);
+        return mu / denom;
+    }
+
+    void apply_shift_terminal(std::vector<float>& sigmas) const {
+        if (shift_terminal <= 0.0f || sigmas.empty()) {
+            return;
+        }
+        float one_minus_last = 1.0f - sigmas.back();
+        if (one_minus_last <= 0.0f) {
+            return;
+        }
+        float scale = one_minus_last / (1.0f - shift_terminal);
+        if (scale == 0.0f) {
+            return;
+        }
+        for (float& sigma : sigmas) {
+            float one_minus = 1.0f - sigma;
+            sigma           = 1.0f - (one_minus / scale);
+        }
+    }
+
+    std::vector<float> get_sigmas(uint32_t n, float sigma_min, float sigma_max, t_to_sigma_t /*t_to_sigma*/) override {
+        std::vector<float> result;
+        if (n == 0) {
+            return result;
+        }
+
+        uint32_t steps = n > 1 ? n - 1 : 1;
+        result.reserve(n + 1);
+
+        for (uint32_t i = 0; i < n; ++i) {
+            float frac  = static_cast<float>(i) / static_cast<float>(steps);
+            float sigma = 1.0f - frac;  // base linear schedule from 1 -> 0
+
+            if (use_dynamic_shifting) {
+                if (!has_dynamic_mu) {
+                    if (!warned_missing_mu) {
+                        LOG_WARN("FlowMatch Euler schedule missing dynamic mu; falling back to static shift");
+                        warned_missing_mu = true;
+                    }
+                    sigma = shift * sigma / (1.0f + (shift - 1.0f) * sigma);
+                } else {
+                    sigma = use_linear_time_shift ? time_shift_linear_fn(dynamic_mu, 1.0f, sigma)
+                                                 : time_shift_exponential(dynamic_mu, 1.0f, sigma);
+                }
+            } else {
+                sigma = shift * sigma / (1.0f + (shift - 1.0f) * sigma);
+            }
+
+            result.push_back(std::clamp(sigma, 0.0f, 1.0f));
+        }
+
+        apply_shift_terminal(result);
+
+        // Map back to the requested sigma range
+        for (float& sigma : result) {
+            sigma = sigma_min + sigma * (sigma_max - sigma_min);
+        }
+
+        if (invert_sigmas) {
+            float range = sigma_max - sigma_min;
+            if (range != 0.0f) {
+                for (float& sigma : result) {
+                    sigma = sigma_max - (sigma - sigma_min);
+                }
+            }
+        }
+
+        result.push_back(0.0f);
         return result;
     }
 };

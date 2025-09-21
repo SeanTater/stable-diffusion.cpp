@@ -462,6 +462,9 @@ public:
             dd_config.z_channels = 16;
             use_quant            = false;
         }
+        if (sd_version_is_qwen_image(version)) {
+            dd_config.ch = 96;  // Qwen-Image VAE uses 96 base channels
+        }
         if (use_video_decoder) {
             use_quant = false;
         }
@@ -529,7 +532,7 @@ struct VAE : public GGMLRunner {
                          struct ggml_tensor** output,
                          struct ggml_context* output_ctx)                                                         = 0;
     virtual void get_param_tensors(std::map<std::string, struct ggml_tensor*>& tensors, const std::string prefix) = 0;
-    virtual void enable_conv2d_direct(){};
+    virtual void enable_conv2d_direct() {};
 };
 
 struct AutoEncoderKL : public VAE {

@@ -61,6 +61,7 @@ enum scheduler_t {
     SGM_UNIFORM,
     SIMPLE,
     SMOOTHSTEP,
+    FLOWMATCH_EULER,
     SCHEDULE_COUNT
 };
 

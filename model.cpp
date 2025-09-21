@@ -1717,13 +1717,21 @@ SDVersion ModelLoader::get_sd_version() {
     bool is_xl                       = false;
     bool is_flux                     = false;
     bool is_wan                      = false;
+    bool is_qwen                     = false;
     int64_t patch_embedding_channels = 0;
     bool has_img_emb                 = false;
 
     for (auto& tensor_storage : tensor_storages) {
-        if (!(is_xl || is_flux)) {
+        if (!(is_xl || is_flux || is_qwen)) {
             if (tensor_storage.name.find("model.diffusion_model.double_blocks.") != std::string::npos) {
                 is_flux = true;
+                if (input_block_checked) {
+                    break;
+                }
+            }
+            if (tensor_storage.name.find("model.diffusion_model.transformer_blocks.") != std::string::npos ||
+                tensor_storage.name.find("model.diffusion_model.img_in.") != std::string::npos) {
+                is_qwen = true;
                 if (input_block_checked) {
                     break;
                 }
@@ -1807,6 +1815,10 @@ SDVersion ModelLoader::get_sd_version() {
             return VERSION_FLUX_FILL;
         }
         return VERSION_FLUX;
+    }
+
+    if (is_qwen) {
+        return VERSION_QWEN_IMAGE;
     }
 
     if (token_embedding_weight.ne[0] == 768) {
